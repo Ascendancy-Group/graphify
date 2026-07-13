@@ -1,3 +1,124 @@
+# 🏗️ Ascendancy Group — Graphify
+
+> **This is Ascendancy Group's curated fork of [graphify](https://github.com/Graphify-Labs/graphify) by [Graphify-Labs](https://github.com/Graphify-Labs).**
+> We maintain this fork to track upstream improvements while applying our own vetting, use-case documentation, and implementation planning.
+
+## Why We Use Graphify
+
+Graphify turns any codebase — code, SQL schemas, docs, infrastructure configs — into a queryable knowledge graph. For Ascendancy Group, this solves a real problem: AI coding agents burn tokens reading raw files to build context. With Graphify, agents query the graph instead.
+
+## Our Use Cases — Ranked by Impact
+
+### 🥇 #1 — Token Cost Reduction on Large Codebases
+When coding agents (Bob, Mason, Testbed, Codex) work on a project, they read raw files to build context — burning tokens fast. With Graphify, instead of reading 20 files to understand how auth connects to the DB schema, an agent runs `graphify query "how does auth work"` and gets a scoped subgraph. One query vs. 20 file reads. On multi-session projects this compounds into significant cost savings.
+
+### 🥈 #2 — Multi-Agent Handoffs
+When agents hand off between sessions or between each other, there's always a "figure out where we are" cost. With a live graph, any agent can orient instantly: `graphify explain "JobCard"` → here's what it is, what it connects to, where it lives. Context bootstrapping goes from minutes to seconds.
+
+### 🥉 #3 — GFMJ (GoFindMyJob) — Full-Stack Project Graph
+GFMJ has a Next.js frontend, Supabase (PostgreSQL schemas), API routes, and Vercel config. Graphify maps all of it into one graph — so you can ask "what touches the jobs table" and trace from DB schema → API route → React component in one query.
+
+### 4 — Client Onboarding / Premier Auto
+When picking up a client codebase for the first time, the first hour is archaeology. `/graphify .` produces a community map, the "god nodes" (what everything flows through), and a GRAPH_REPORT.md summary. Cuts onboarding time significantly.
+
+### 5 — Living Documentation
+GRAPH_REPORT.md is a free artifact — key concepts, surprising connections, suggested questions. On client deliverables or handoffs, it's a solid technical doc starting point with near-zero extra effort.
+
+## Implementation Plan (for Testbed — Week of 2026-07-14)
+
+### Goal
+Install and validate Graphify on our two primary active projects: GFMJ and Premier Auto. Establish a graph-refresh workflow for coding sessions.
+
+### Prerequisites
+- [ ] Python 3.10+ installed on bobwebdev-m1
+- [ ] `uv` installed (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
+- [ ] Access to GFMJ repo (`/tmp/gfmj-check` or fresh clone)
+- [ ] Access to Premier Auto repo
+
+### Step 1 — Install Graphify CLI
+```bash
+uv tool install graphifyy
+graphify --version  # confirm install
+```
+
+### Step 2 — Install OpenClaw skill
+```bash
+graphify install --platform claw
+# or: graphify claw install
+```
+Verify the skill appears in OpenClaw's skill list.
+
+### Step 3 — Build GFMJ graph
+```bash
+cd /path/to/gfmj
+graphify .
+# Output: graphify-out/graph.html, GRAPH_REPORT.md, graph.json
+```
+Open `graph.html` in browser. Review GRAPH_REPORT.md. Report: how many nodes, top communities, god nodes identified.
+
+### Step 4 — Install project-scoped skill for GFMJ
+```bash
+cd /path/to/gfmj
+graphify install --project --platform claw
+git add .claude/  # or wherever it writes
+git commit -m "chore: add graphify skill"
+```
+
+### Step 5 — Validate query interface
+Test these queries against the GFMJ graph:
+```bash
+graphify query "how does authentication work"
+graphify query "what touches the jobs table"
+graphify explain "JobCard"
+graphify path "user" "job posting"
+```
+Report back: are answers accurate? Are paths sensible?
+
+### Step 6 — Repeat for Premier Auto repo
+Same process as Steps 3-5.
+
+### Step 7 — Add SQL extras (Supabase schemas)
+```bash
+uv tool install "graphifyy[sql]"
+uv tool install "graphifyy[postgres]"
+# Then re-run graphify . to include schema extraction
+```
+
+### Step 8 — Document findings
+Update `HANDOFF.md` and post a summary to #gofindmyjob-project with:
+- Node counts per project
+- Top 3 god nodes per project
+- Any issues encountered
+- Recommended graph-refresh cadence
+
+### Success Criteria
+- [ ] Graphify CLI installed and working on bobwebdev-m1
+- [ ] OpenClaw skill registered
+- [ ] GFMJ graph built, queryable, and accurate
+- [ ] Premier Auto graph built
+- [ ] At least one coding agent session uses graph queries instead of file reads
+- [ ] Findings documented in HANDOFF.md
+
+### Recommended Workflow Going Forward
+Add to session startup (after bootstrap): if `graphify-out/graph.json` exists and is < 24h old, skip rebuild. Otherwise: `graphify .` before starting work. Takes ~30-60 seconds on a mid-size project.
+
+## Security Review — 2026-07-13
+
+| Category | Status | Notes |
+|---|---|---|
+| Shell scripts | ✅ PASS | Only `tests/fixtures/sample.sh` — a benign test fixture. No `curl\|bash`, no `wget\|sh`, no hardcoded creds, no `rm -rf` on arbitrary paths, no privilege escalation. |
+| Python — dangerous calls (`shell=True`, `eval`, `exec`) | ✅ PASS | No `shell=True` found. No `eval()`/`exec()` used on external input. Internal `_eval()` in detect.py is a local closure, not `builtins.eval`. |
+| Python — subprocess usage | ✅ PASS | `subprocess` used in: `google_workspace.py` (calls `gws` CLI with fixed args, no user-controlled shell expansion), `hooks.py` (spawns graphify itself), `llm.py` (spawns Claude/Codex CLIs), `prs.py` (calls `gh`). All calls use list-form args, no `shell=True`. |
+| Python — network calls | ✅ PASS | Network access is isolated to `security.py` → `safe_fetch()` / `safe_fetch_text()`. Includes full SSRF protection: URL scheme whitelist (http/https only), DNS resolution + private-IP block, NAT64 unwrap, memory-bomb cap (50 MB), redirect re-validation. Cloud metadata endpoints explicitly blocked. |
+| Python — file writes outside project dir | ✅ PASS | `install.py` writes to project-relative dirs only (`.openclaw/`, `.claude/`, `.opencode/`, etc.). `validate_graph_path()` in `security.py` enforces confinement to `graphify-out/`. |
+| Dependencies (`pyproject.toml`) | ✅ PASS | All dependencies are well-known, pinned with version bounds. Notable: `starlette>=1.3.1` explicitly pinned above two CVEs (CVE-2026-48818, CVE-2026-54283). `yt-dlp>=2026.6.9` pinned to recent release. No suspicious or unknown packages. Dev deps include `bandit` and `pip-audit` — security tooling in the build chain is a positive signal. |
+| Unexpected binaries | ✅ PASS | No compiled binaries or executables found outside `.git/`. All non-text files are test fixtures (`.sh`, `.zig`, `.cs`, `.sql`, `.ex`, `.c`, etc.) — expected for a multi-language AST extractor. |
+| PyPI package name match | ✅ PASS | `pyproject.toml` declares `name = "graphifyy"` at version `0.9.13`. PyPI confirms `graphifyy 0.9.13` is the current published version. Names and versions match exactly. |
+| Recent commit history | ✅ PASS | 20 most recent commits are all routine: bug fixes, test additions, docs updates. No suspicious commits (credential additions, obfuscated code, unexpected binary blobs). |
+| `graphify install` write scope | ✅ PASS | Installs skill files to platform-specific config dirs (`.openclaw/skills/graphify/`, `.claude/`, `.opencode/`, `.gemini/`, `.github/`, `.kiro/`). All are project-relative or `~/.config`-scoped. No writes to `/etc`, `/usr`, or other system paths. No network calls during install. |
+
+**Overall Security Verdict: ✅ PASS — No concerns found. Safe to use.**
+
 <p align="center">
   <a href="https://graphify.com"><img src="https://raw.githubusercontent.com/Graphify-Labs/graphify/v8/docs/logo.png" width="300" height="140" alt="Graphify"/></a>
 </p>

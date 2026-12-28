@@ -1,4 +1,5 @@
 """Tests for token-aware chunking and parallel chunk execution in graphify.llm."""
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -279,6 +280,623 @@ def test_corpus_parallel_continues_after_chunk_failure(tmp_path, capsys):
     assert "failed" in err and "simulated API error" in err
 
 
+def test_checkpoint_scopes_cache_writes_to_chunk_files(tmp_path):
+    """#1757: the per-chunk incremental checkpoint must not let a chunk's
+    mis-attributed node clobber another corpus file's semantic cache. A chunk
+    processing only A.py that returns a node attributed to B.py must leave B.py's
+    existing cache entry untouched. Guards the call site the original fix missed."""
+    from graphify.llm import extract_corpus_parallel
+    from graphify.cache import save_semantic_cache, load_cached
+
+    a = tmp_path / "A.py"; a.write_text("def a(): pass")
+    b = tmp_path / "B.py"; b.write_text("def b(): pass")
+
+    # Seed B.py's legitimate semantic cache (a full, correct entry).
+    save_semantic_cache(
+        [{"id": "b_real", "source_file": "B.py", "file_type": "code"}],
+        [], [], root=tmp_path,
+    )
+    before = load_cached(b, tmp_path, kind="semantic")
+    assert before and [n["id"] for n in before["nodes"]] == ["b_real"]
+
+    # The chunk dispatches only A.py, but the (untrusted) model result attributes
+    # a stray node to B.py — the #1757 mis-attribution.
+    def stray(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "a_ok", "source_file": "A.py", "file_type": "code"},
+                {"id": "b_stray", "source_file": "B.py", "file_type": "code"},
+            ],
+            "edges": [], "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stray):
+        extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    # B.py's cache is unchanged: the stray node was rejected, not merged in.
+    after = load_cached(b, tmp_path, kind="semantic")
+    assert [n["id"] for n in after["nodes"]] == ["b_real"], (
+        f"B.py cache was clobbered by an out-of-chunk node: {after}"
+    )
+    # A.py (the actual chunk file) was legitimately cached. The checkpoint stamps
+    # entries with the prompt that produced them (#1939), so read that namespace.
+    from graphify.llm import _extraction_system
+
+    a_cache = load_cached(a, tmp_path, kind="semantic", prompt=_extraction_system())
+    assert a_cache and any(n["id"] == "a_ok" for n in a_cache["nodes"])
+
+
+def test_truncated_chunk_is_cached_partial_and_missed_on_reload(tmp_path):
+    """A single-file chunk that stays truncated is checkpointed as a PARTIAL
+    entry, so reloading it is a cache miss (the file re-dispatches next run)
+    instead of serving the incomplete node set forever."""
+    from graphify.llm import extract_corpus_parallel, _extraction_system
+    from graphify.cache import load_cached
+
+    doc = tmp_path / "doc.md"; doc.write_text("# Heading\nlots of prose\n")
+
+    def truncated(chunk, **kwargs):
+        return {
+            "nodes": [{"id": "n1", "source_file": "doc.md", "file_type": "document"}],
+            "edges": [], "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+            "finish_reason": "length",
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=truncated):
+        extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    # The entry was written but stamped partial, so load_cached rejects it.
+    assert load_cached(doc, tmp_path, kind="semantic", prompt=_extraction_system()) is None
+
+
+def test_checkpoint_writes_deep_namespace_in_deep_mode(tmp_path):
+    """#1894: the per-chunk checkpoint must follow the run's mode — a
+    deep_mode=True run checkpoints into cache/semantic-deep/, leaving the
+    standard cache/semantic/ namespace untouched (and vice versa)."""
+    from graphify.llm import extract_corpus_parallel, _extraction_system
+    from graphify.cache import load_cached
+
+    doc = tmp_path / "doc.md"
+    doc.write_text("# Doc\n\nsome content\n")
+
+    def ok(chunk, **kwargs):
+        return {
+            "nodes": [{"id": "d1", "source_file": "doc.md", "file_type": "document"}],
+            "edges": [], "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=ok):
+        extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+            deep_mode=True,
+        )
+
+    # The checkpoint also stamps entries with the prompt that produced them
+    # (#1939) — a deep run's prompt carries the deep suffix.
+    deep = load_cached(doc, tmp_path, kind="semantic-deep",
+                       prompt=_extraction_system(deep=True))
+    assert deep and [n["id"] for n in deep["nodes"]] == ["d1"], (
+        "deep-mode checkpoint must land in cache/semantic-deep/"
+    )
+    assert load_cached(doc, tmp_path, kind="semantic",
+                       prompt=_extraction_system(deep=False)) is None, (
+        "deep-mode checkpoint must not write the standard semantic namespace"
+    )
+
+
+def test_omitted_documents_are_reconciled_and_warned(tmp_path, capsys):
+    """#1890: a chunk can return a clean, non-empty response that omits some of the
+    documents it was given. Those docs must not vanish silently — the run reports
+    them in `uncovered_files` and warns, instead of dropping them with no signal."""
+    from graphify.llm import extract_corpus_parallel
+
+    docs = []
+    for i in range(4):
+        f = tmp_path / f"doc{i}.md"
+        f.write_text(f"# Doc {i}\n\nsome content\n", encoding="utf-8")
+        docs.append(f)
+
+    def omit_odd(chunk, **kwargs):
+        # Return nodes only for even-numbered docs; a clean response, not a failure.
+        nodes = []
+        for u in chunk:
+            name = getattr(u, "path", u).name
+            idx = int(name[len("doc")])
+            if idx % 2 == 0:
+                nodes.append({"id": f"n{idx}", "source_file": name, "file_type": "document"})
+        return {"nodes": nodes, "edges": [], "hyperedges": [], "input_tokens": 1, "output_tokens": 1}
+
+    with patch("graphify.llm.extract_files_direct", side_effect=omit_odd):
+        result = extract_corpus_parallel(
+            docs, backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    uncovered = {Path(p).name for p in result.get("uncovered_files", [])}
+    assert uncovered == {"doc1.md", "doc3.md"}, f"reconciliation missed omissions: {uncovered}"
+    err = capsys.readouterr().err
+    assert "produced no nodes" in err and "doc1.md" in err
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_files_of_a_failed_chunk_are_not_reported_as_model_omissions(
+    tmp_path, capsys, max_concurrency,
+):
+    """#3616: a chunk that raises never got a model response, so its files must
+    not be described as "the model returned a response but omitted them". Only
+    files absent from a successful chunk keep that wording; both still land in
+    `uncovered_files` so a re-run retries them. Serial and pooled paths alike."""
+    from graphify.llm import extract_corpus_parallel
+
+    failed = tmp_path / "failed.md"
+    failed.write_text("# Failed\n", encoding="utf-8")
+    omitted = tmp_path / "omitted.md"
+    omitted.write_text("# Omitted\n", encoding="utf-8")
+    kept = tmp_path / "kept.md"
+    kept.write_text("# Kept\n", encoding="utf-8")
+
+    def fake(chunk, **kwargs):
+        name = getattr(chunk[0], "path", chunk[0]).name
+        if name == "failed.md":
+            raise ImportError("OpenAI package not installed.")
+        nodes = [] if name == "omitted.md" else [
+            {"id": "k", "source_file": name, "file_type": "document"}
+        ]
+        return {"nodes": nodes, "edges": [], "hyperedges": [], "input_tokens": 1, "output_tokens": 1}
+
+    with patch("graphify.llm.extract_files_direct", side_effect=fake):
+        result = extract_corpus_parallel(
+            [failed, omitted, kept], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=max_concurrency,
+        )
+
+    assert result["failed_chunks"] == 1
+    assert {Path(p).name for p in result["uncovered_files"]} == {"failed.md", "omitted.md"}
+    lines = [line for line in capsys.readouterr().err.splitlines() if "produced no nodes" in line]
+    failed_lines = [line for line in lines if "failed.md" in line]
+    omitted_lines = [line for line in lines if "omitted.md" in line]
+    assert failed_lines and omitted_lines
+    assert all("failed before returning a response" in line for line in failed_lines)
+    assert not any("returned a response but omitted" in line for line in failed_lines), (
+        "a failed chunk's file was described as a model omission (#3616)"
+    )
+    assert all("returned a response but omitted" in line for line in omitted_lines)
+
+
+def test_out_of_scope_nodes_are_dropped_from_merged_result(tmp_path, capsys):
+    """#1895: the #1757 cache guard skips the CACHE write for a node attributed
+    to a real corpus file that was not dispatched, but the node itself still
+    flowed into merged["nodes"] and landed in graph.json. The merged result must
+    drop such nodes (and edges/hyperedges touching them), warn once, and record
+    the count — while keeping in-scope sibling attributions (a node attributed
+    to a different dispatched file in the same chunk) and non-file concept
+    source_files, mirroring the #1757 `.is_file()` condition."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "A.md"; a.write_text("# a\n")
+    c = tmp_path / "C.md"; c.write_text("# c\n")
+    # B.py exists on disk but is NOT dispatched — the #1895 out-of-scope case.
+    b = tmp_path / "B.py"; b.write_text("def b(): pass\n")
+
+    def stray(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "a_ok", "source_file": "A.md", "file_type": "document"},
+                # sibling attribution: a different dispatched file in the same chunk
+                {"id": "c_sibling", "source_file": "C.md", "file_type": "document"},
+                # out-of-scope: real file on disk, never dispatched
+                {"id": "b_stray", "source_file": "B.py", "file_type": "code"},
+                # concept node: source_file is not a file — must survive
+                {"id": "auth_flow", "source_file": "auth flow", "file_type": "concept"},
+            ],
+            "edges": [
+                {"source": "a_ok", "target": "c_sibling", "source_file": "A.md"},
+                {"source": "a_ok", "target": "b_stray", "source_file": "A.md"},
+            ],
+            "hyperedges": [
+                {"id": "h_bad", "nodes": ["a_ok", "c_sibling", "b_stray"], "source_file": "A.md"},
+                {"id": "h_ok", "nodes": ["a_ok", "c_sibling", "auth_flow"], "source_file": "A.md"},
+            ],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stray):
+        result = extract_corpus_parallel(
+            [a, c], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+        )
+
+    ids = {n["id"] for n in result["nodes"]}
+    assert "b_stray" not in ids, "out-of-scope node leaked into the merged graph (#1895)"
+    assert {"a_ok", "c_sibling", "auth_flow"} <= ids, (
+        f"in-scope sibling/concept attributions must be kept: {ids}"
+    )
+    assert result["out_of_scope_dropped"] == 1
+    # Edges/hyperedges referencing the dropped node id are gone; in-scope ones stay.
+    assert all(
+        "b_stray" not in (e.get("source"), e.get("target")) for e in result["edges"]
+    ), f"edge to dropped node survived: {result['edges']}"
+    assert any(
+        e["source"] == "a_ok" and e["target"] == "c_sibling" for e in result["edges"]
+    )
+    assert [h["id"] for h in result["hyperedges"]] == ["h_ok"]
+    err = capsys.readouterr().err
+    assert "out-of-scope" in err and "B.py" in err
+    # The dispatched files all produced nodes — reconciliation sees no gaps.
+    assert result["uncovered_files"] == []
+
+
+def test_rationale_stub_nodes_are_dropped_from_merged_result(tmp_path, capsys):
+    """#751: the extraction prompt tells the model to store WHY-type prose as a
+    `rationale` attribute on the relevant concept node, not as its own node, but
+    chunked semantic extraction still emits sentence-fragment "rationale" nodes
+    at a high rate. Each stub falls back to a plain counter id
+    (`{stem}_rationale_{n}`) since it has no named entity to derive a
+    label-based id from. The merged result must drop such nodes (and
+    edges/hyperedges touching them), warn once, and record the count — while
+    keeping a `rationale` node whose id does NOT carry that counter shape (a
+    well-labeled, genuinely concept-like rationale node the schema intends)."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "ADR.md"; a.write_text("# adr\n")
+
+    def rationale_heavy(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "adr_offline_first", "source_file": "ADR.md", "file_type": "concept"},
+                # stub: counter id, sentence-fragment label
+                {
+                    "id": "adr_rationale_14",
+                    "label": "Offline first was chosen because mobile",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+                {
+                    "id": "adr_rationale_27",
+                    "label": "connectivity in target markets is unreliable",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+                # kept: rationale file_type, but a genuinely concept-shaped id/label
+                {
+                    "id": "adr_eventual_consistency",
+                    "label": "Eventual Consistency",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+            ],
+            "edges": [
+                {"source": "adr_rationale_14", "target": "adr_offline_first", "source_file": "ADR.md"},
+                {"source": "adr_eventual_consistency", "target": "adr_offline_first", "source_file": "ADR.md"},
+            ],
+            "hyperedges": [
+                {
+                    "id": "h_bad",
+                    "nodes": ["adr_offline_first", "adr_rationale_14", "adr_rationale_27"],
+                    "source_file": "ADR.md",
+                },
+                {
+                    "id": "h_ok",
+                    "nodes": ["adr_offline_first", "adr_eventual_consistency"],
+                    "source_file": "ADR.md",
+                },
+            ],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=rationale_heavy):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+        )
+
+    ids = {n["id"] for n in result["nodes"]}
+    assert "adr_rationale_14" not in ids and "adr_rationale_27" not in ids, (
+        f"rationale stub leaked into the merged graph (#751): {ids}"
+    )
+    assert {"adr_offline_first", "adr_eventual_consistency"} <= ids, (
+        f"genuine concept and concept-shaped rationale nodes must be kept: {ids}"
+    )
+    assert result["rationale_stubs_dropped"] == 2
+    assert all(
+        "adr_rationale_14" not in (e.get("source"), e.get("target"))
+        and "adr_rationale_27" not in (e.get("source"), e.get("target"))
+        for e in result["edges"]
+    ), f"edge to dropped stub survived: {result['edges']}"
+    assert any(
+        e["source"] == "adr_eventual_consistency" and e["target"] == "adr_offline_first"
+        for e in result["edges"]
+    )
+    assert [h["id"] for h in result["hyperedges"]] == ["h_ok"]
+    err = capsys.readouterr().err
+    assert "rationale-stub" in err and "2" in err
+
+
+def test_rationale_stub_drop_count_is_zero_when_no_stub_shaped_ids(tmp_path, capsys):
+    """Counter-test: a run with no counter-shaped rationale ids records
+    rationale_stubs_dropped == 0, no warning, and an AST-style rationale id
+    (which legitimately has the same `_rationale_<digits>` shape, since this
+    filter only ever runs on chunked semantic output) is never at risk here
+    because extract_corpus_parallel never receives AST results at all."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "ADR.md"; a.write_text("# adr\n")
+
+    def clean(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "adr_offline_first", "source_file": "ADR.md", "file_type": "concept"},
+                {
+                    "id": "adr_eventual_consistency",
+                    "label": "Eventual Consistency",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+            ],
+            "edges": [], "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=clean):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+        )
+
+    assert result["rationale_stubs_dropped"] == 0
+    assert {n["id"] for n in result["nodes"]} == {"adr_offline_first", "adr_eventual_consistency"}
+    err = capsys.readouterr().err
+    assert "rationale-stub" not in err
+
+
+def test_edge_between_kept_nodes_survives_when_source_file_was_not_dispatched(tmp_path):
+    """#2276: a references edge between two re-extracted pages is kept when the
+    model stamps it with a real file this run did not dispatch, and a node
+    attributed to another undispatched file is still dropped."""
+    from graphify.build import build, build_merge
+    from graphify.cache import scope_semantic_result
+    from graphify.export import to_json
+    from graphify.llm import extract_corpus_parallel
+
+    page_a = tmp_path / "page_a.md"
+    page_b = tmp_path / "page_b.md"
+    log = tmp_path / "log.md"
+    other = tmp_path / "other.md"
+    for path in (page_a, page_b, log, other):
+        path.write_text("# page\n", encoding="utf-8")
+
+    def _node(nid: str, source_file: str) -> dict:
+        return {
+            "id": nid,
+            "label": nid,
+            "file_type": "document",
+            "source_file": source_file,
+            "source_location": None,
+            "_origin": "semantic",
+        }
+
+    def _edge(source: str, target: str, source_file: str) -> dict:
+        return {
+            "source": source,
+            "target": target,
+            "relation": "references",
+            "source_location": None,
+            "_origin": "semantic",
+            "confidence": "INFERRED",
+            "weight": 1.0,
+            "source_file": source_file,
+            "file_type": "document",
+        }
+
+    prior = {
+        "nodes": [
+            _node("page_a", "page_a.md"),
+            _node("page_b", "page_b.md"),
+            _node("log", "log.md"),
+            _node("leaf", "log.md"),
+        ],
+        "edges": [
+            _edge("log", "leaf", "log.md"),
+            _edge("page_a", "page_b", "page_a.md"),
+        ],
+        "hyperedges": [],
+    }
+    graph_path = tmp_path / "graph.json"
+    to_json(build([prior], root=tmp_path), {}, str(graph_path))
+
+    def fresh(chunk, **kwargs):
+        return {
+            "nodes": [
+                _node("page_a", "page_a.md"),
+                _node("page_b", "page_b.md"),
+                _node("stray", "other.md"),
+            ],
+            "edges": [
+                _edge("page_a", "page_b", "log.md"),
+                _edge("page_a", "stray", "page_a.md"),
+            ],
+            "hyperedges": [],
+            "input_tokens": 1,
+            "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=fresh):
+        result = extract_corpus_parallel(
+            [page_a, page_b], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+        )
+
+    assert any(
+        e.get("source") == "page_a" and e.get("target") == "page_b"
+        for e in result["edges"]
+    ), f"page_a→page_b missing after extract: {result['edges']}"
+    assert all(n.get("id") != "stray" for n in result["nodes"])
+
+    scope_semantic_result(result, tmp_path, [page_a, page_b])
+    assert any(
+        e.get("source") == "page_a" and e.get("target") == "page_b"
+        for e in result["edges"]
+    ), f"page_a→page_b missing after scope: {result['edges']}"
+
+    G = build_merge([result], graph_path, root=tmp_path)
+    assert G.has_edge("page_a", "page_b")
+    assert G.has_edge("log", "leaf")
+    assert "stray" not in G
+    assert not G.has_edge("page_a", "stray")
+    assert "page_a" in G and "page_b" in G
+
+
+def test_out_of_scope_drop_count_is_zero_when_all_in_scope(tmp_path, capsys):
+    """Counter-test: a clean run records out_of_scope_dropped == 0 and no warning."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "A.md"; a.write_text("# a\n")
+
+    def clean(chunk, **kwargs):
+        return {
+            "nodes": [{"id": "a_ok", "source_file": "A.md", "file_type": "document"}],
+            "edges": [], "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=clean):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    assert result["out_of_scope_dropped"] == 0
+    assert [n["id"] for n in result["nodes"]] == ["a_ok"]
+    assert "out-of-scope" not in capsys.readouterr().err
+
+
+def test_extracted_confidence_is_downgraded_for_a_non_ast_node(tmp_path):
+    """#2270: a doc describes a planned method on a real class and names the
+    class's own code file as the method node's source_file. The model reads
+    the method name verbatim from the doc, so it still reports the edge as
+    EXTRACTED even though the method was never implemented. EXTRACTED reads
+    downstream as "AST derived, deterministic" (graphify/report.py), which
+    this pass never is, so the merged result must downgrade it to INFERRED
+    whenever either endpoint is not a genuinely AST origin node."""
+    from graphify.llm import extract_corpus_parallel
+
+    doc = tmp_path / "plan.md"
+    doc.write_text("# plan\nSvc.ghostMethod() will acquire a lock.\n")
+
+    def planned(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "svc_class", "source_file": "src/svc.ts", "file_type": "code"},
+                {"id": "ghost_method", "source_file": "src/svc.ts", "file_type": "code"},
+            ],
+            "edges": [
+                {
+                    "source": "svc_class", "target": "ghost_method",
+                    "relation": "method", "confidence": "EXTRACTED",
+                    "source_file": "plan.md",
+                },
+            ],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=planned):
+        result = extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    edge = result["edges"][0]
+    assert edge["confidence"] == "INFERRED", (
+        f"a semantic origin node's edge must not keep EXTRACTED: {edge}"
+    )
+
+
+def test_extracted_confidence_survives_when_both_endpoints_are_ast(tmp_path):
+    """Counter-test: an edge whose endpoints are already stamped AST origin
+    (e.g. carried forward from a prior AST pass) keeps its EXTRACTED
+    confidence untouched — the downgrade only targets non AST nodes."""
+    from graphify.llm import extract_corpus_parallel
+
+    doc = tmp_path / "plan.md"
+    doc.write_text("# plan\n")
+
+    def already_ast(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "real_a", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+                {"id": "real_b", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+            ],
+            "edges": [
+                {
+                    "source": "real_a", "target": "real_b",
+                    "relation": "calls", "confidence": "EXTRACTED",
+                    "source_file": "src/a.ts",
+                },
+            ],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=already_ast):
+        result = extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    edge = result["edges"][0]
+    assert edge["confidence"] == "EXTRACTED", (
+        f"an edge between two genuinely AST origin nodes must keep EXTRACTED: {edge}"
+    )
+
+
+def test_checkpoint_caches_sliced_document_chunks(tmp_path, capsys):
+    """#1870: the checkpoint's allowlist must resolve a FileSlice to its parent
+    path (via unit_path), not read a non-existent `.rel`. An oversized doc is
+    split into FileSlice units; before the fix each sliced chunk leaked the
+    FileSlice object into the allowlist, so save_semantic_cache raised TypeError,
+    the best-effort except swallowed it, and the slice was never checkpointed."""
+    from graphify.llm import (
+        extract_corpus_parallel, expand_oversized_files, _FILE_CHAR_CAP, _extraction_system,
+    )
+    from graphify.file_slice import FileSlice
+    from graphify.cache import load_cached
+
+    doc = tmp_path / "big.md"
+    doc.write_text("# Title\n" + ("word " * 12000) + "\n## Section\n" + ("more " * 12000))
+    # sanity: the doc really does slice into FileSlice units
+    units = expand_oversized_files([doc], _FILE_CHAR_CAP)
+    assert len(units) > 1 and all(isinstance(u, FileSlice) for u in units)
+
+    def sliced(chunk, **kwargs):
+        assert any(isinstance(c, FileSlice) for c in chunk)
+        return {
+            "nodes": [{"id": "big_title", "source_file": "big.md", "file_type": "document"}],
+            "edges": [], "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=sliced):
+        extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    assert "incremental cache checkpoint failed" not in capsys.readouterr().err, (
+        "checkpoint raised on a FileSlice chunk (#1870)"
+    )
+    # The checkpoint stamps entries with the prompt that produced them (#1939).
+    cached = load_cached(doc, tmp_path, kind="semantic", prompt=_extraction_system())
+    assert cached and any(n["id"] == "big_title" for n in cached["nodes"]), (
+        "sliced document was never checkpointed (#1870)"
+    )
+
+
 def test_corpus_parallel_legacy_mode_when_token_budget_is_none(tmp_path):
     """token_budget=None should fall back to legacy fixed-count chunking."""
     from graphify.llm import extract_corpus_parallel
@@ -465,6 +1083,68 @@ def test_adaptive_retry_single_file_truncation_does_not_recurse(tmp_path, capsys
     assert "single-file chunk" in err and "truncated" in err
 
 
+def test_adaptive_retry_marks_single_file_truncation_partial(tmp_path):
+    """A non-splittable single-file truncation keeps its partial result but
+    marks every item ``_partial`` so it is not cached as complete."""
+    from graphify.llm import _extract_with_adaptive_retry
+
+    f = tmp_path / "huge.py"; f.write_text("x")
+
+    def stub(chunk, **kwargs):
+        return _stub_with_finish(len(chunk), finish_reason="length")
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        result = _extract_with_adaptive_retry(
+            [f], backend="kimi", api_key=None, model=None, root=tmp_path, max_depth=3
+        )
+
+    assert result["nodes"], "the partial result should still be returned"
+    assert all(n.get("_partial") for n in result["nodes"])
+
+
+def test_adaptive_retry_marks_max_depth_giveup_partial(tmp_path):
+    """When recursion caps at max_depth with everything still truncated, the
+    merged partial result is marked ``_partial`` on every item."""
+    from graphify.llm import _extract_with_adaptive_retry
+
+    files = [tmp_path / f"f{i}.py" for i in range(8)]
+    for f in files:
+        f.write_text("x")
+
+    def stub(chunk, **kwargs):
+        return _stub_with_finish(len(chunk), finish_reason="length")
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        result = _extract_with_adaptive_retry(
+            files, backend="kimi", api_key=None, model=None, root=tmp_path, max_depth=2
+        )
+
+    assert result["nodes"]
+    assert all(n.get("_partial") for n in result["nodes"])
+
+
+def test_adaptive_retry_successful_split_is_not_marked_partial(tmp_path):
+    """A truncation that IS recovered by splitting yields a complete result —
+    it must NOT carry the partial marker."""
+    from graphify.llm import _extract_with_adaptive_retry
+
+    files = [tmp_path / f"f{i}.py" for i in range(4)]
+    for f in files:
+        f.write_text("x")
+
+    def stub(chunk, **kwargs):
+        finish = "length" if len(chunk) == 4 else "stop"
+        return _stub_with_finish(len(chunk), finish_reason=finish)
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        result = _extract_with_adaptive_retry(
+            files, backend="kimi", api_key=None, model=None, root=tmp_path, max_depth=3
+        )
+
+    assert result["nodes"]
+    assert not any(n.get("_partial") for n in result["nodes"])
+
+
 def test_corpus_parallel_uses_adaptive_retry(tmp_path):
     """End-to-end: extract_corpus_parallel routes through adaptive retry,
     so a chunk that truncates gets split and merged transparently before
@@ -499,6 +1179,78 @@ def test_corpus_parallel_uses_adaptive_retry(tmp_path):
     assert len(chunk_done_args) == 1
     assert chunk_done_args[0] == (0, 1, 4)
     assert len(result["nodes"]) == 4
+
+
+def test_corpus_parallel_cancels_queued_chunks_when_callback_raises(tmp_path, monkeypatch):
+    """A raising on_chunk_done must not run chunks that are still queued (#5184).
+
+    The pool submits every chunk before the first callback. Two workers take
+    the first pair and the callback rejects the first result. Work already
+    inside the model may finish; a chunk that has not started must not be
+    called, and the callback's own exception must propagate.
+    """
+    from graphify.llm import extract_corpus_parallel
+
+    monkeypatch.setenv("GRAPHIFY_NO_INCREMENTAL_CACHE", "1")
+    files = [tmp_path / f"d{index}.md" for index in range(6)]
+    for path in files:
+        path.write_text("Cedar requires Beacon approval.\n")
+
+    pair = threading.Barrier(2)
+    failed = threading.Event()
+    lock = threading.Lock()
+    calls = []
+    callbacks = []
+    # Long enough that cancel wins over the worker picking up the rest of the
+    # queue, short enough that the pre-fix run still finishes in this test.
+    hold_s = 0.3
+
+    def _result(path: Path) -> dict:
+        return {
+            "nodes": [{"id": path.stem, "label": path.stem, "source_file": str(path)}],
+            "edges": [],
+            "hyperedges": [],
+            "finish_reason": "stop",
+        }
+
+    def fake(chunk, **kwargs):
+        index = int(chunk[0].stem[1:])
+        with lock:
+            calls.append(index)
+        if index >= 2:
+            time.sleep(hold_s)
+            return _result(chunk[0])
+        pair.wait(5)
+        if index != 0:
+            time.sleep(hold_s)
+        return _result(chunk[0])
+
+    def reject(idx, total, result):
+        callbacks.append(idx)
+        failed.set()
+        raise RuntimeError("callback rejected chunk")
+
+    with patch("graphify.llm.extract_files_direct", side_effect=fake):
+        with pytest.raises(RuntimeError, match="callback rejected chunk"):
+            extract_corpus_parallel(
+                files,
+                backend="kimi",
+                api_key="unused",
+                model="unused",
+                root=tmp_path,
+                chunk_size=1,
+                token_budget=None,
+                max_concurrency=2,
+                max_retry_depth=0,
+                on_chunk_done=reject,
+            )
+
+    assert callbacks == [0]
+    assert failed.is_set()
+    # 0 and 1 were in flight. The worker freed by chunk 0 may enter chunk 2
+    # before the callback returns. 3, 4, and 5 are still queued.
+    assert 0 in calls and 1 in calls, calls
+    assert all(index < 3 for index in calls), calls
 
 
 # ---- #1685: special-token strings in docs must not crash token estimation ----
